@@ -128,7 +128,7 @@ def _rms1_mismatch(candidate: torch.Tensor, reference: torch.Tensor, tol: dict[s
 
 
 def test_rope_shapes_and_angle_tables_follow_fp64_reference():
-    axes_dims = (8, 12, 12)
+    axes_dims = (8, 10, 14)
     head_dim = sum(axes_dims)
     video_pos = (
         torch.tensor([0, 1, 3, 0]),
@@ -199,6 +199,30 @@ def test_rope_shapes_and_angle_tables_follow_fp64_reference():
     _assert_close(audio_table, expected_audio_rope, ELEMENTWISE_TOL)
 
 
+def test_height_width_axis_swap_is_visible_with_asymmetric_axes():
+    torch.manual_seed(4)
+    axes_dims = (8, 10, 14)
+    swapped_axes_dims = (8, 14, 10)
+    head_dim = sum(axes_dims)
+    video_pos = (
+        torch.tensor([0, 1]),
+        torch.tensor([0, 2]),
+        torch.tensor([0, 1, 3]),
+    )
+    correct = KandinskyRoPE3D(axes_dims, max_pos=(8, 4, 4))
+    swapped = KandinskyRoPE3D(swapped_axes_dims, max_pos=(8, 4, 4))
+    correct_table = correct(video_pos, KANDINSKY_LITE_VIDEO_SCALE_FACTOR)
+    swapped_table = swapped(video_pos, KANDINSKY_LITE_VIDEO_SCALE_FACTOR)
+    assert correct_table.shape == swapped_table.shape == (2, 2, 3, 1, head_dim // 2, 2, 2)
+    assert not torch.allclose(correct_table, swapped_table)
+    assert float((correct_table - swapped_table).abs().max()) > 1e-3
+
+    video_q = torch.randn(2, 2 * 2 * 3, 2, head_dim)
+    rotated = apply_rotary(video_q, correct_table.flatten(0, 2))
+    wrong_rotated = apply_rotary(video_q, swapped_table.flatten(0, 2))
+    assert _rms1_mismatch(wrong_rotated, rotated, ELEMENTWISE_TOL)
+
+
 _DEVICES = [torch.device("cpu")]
 if torch.cuda.is_available():
     _DEVICES.append(torch.device("cuda"))
@@ -208,7 +232,7 @@ _DEVICE_IDS = [f"{device.type}:{index}" for index, device in enumerate(_DEVICES)
 @pytest.mark.parametrize("device", _DEVICES, ids=_DEVICE_IDS)
 def test_rotated_qk_and_input_gradients_match_fp32_reference(device):
     torch.manual_seed(0)
-    axes_dims = (8, 12, 12)
+    axes_dims = (8, 10, 14)
     head_dim = sum(axes_dims)
     video_pos_cpu = (torch.tensor([0, 2, 0]), torch.tensor([1, 2]), torch.tensor([0, 3]))
     audio_pos_cpu = torch.tensor([0, 2, 4, 5])
@@ -287,7 +311,7 @@ def test_rotated_qk_and_input_gradients_match_fp32_reference(device):
 
 def test_audio_frequency_scaling_and_video_axis_scaling_are_sensitive():
     torch.manual_seed(2)
-    axes_dims = (8, 12, 12)
+    axes_dims = (8, 10, 14)
     head_dim = sum(axes_dims)
     audio_pos = torch.tensor([0, 3, 7])
     audio_correct = KandinskyRoPE1D(head_dim, max_pos=16, freqs_scaling=AUDIO_FREQS_SCALING)
@@ -324,7 +348,7 @@ def test_audio_frequency_scaling_and_video_axis_scaling_are_sensitive():
 
 def test_cross_attention_rope_uses_each_stream_table_and_can_be_disabled():
     torch.manual_seed(1)
-    axes_dims = (8, 12, 12)
+    axes_dims = (8, 10, 14)
     head_dim = sum(axes_dims)
     video_pos = (torch.tensor([0, 1]), torch.tensor([0, 1]), torch.tensor([0, 1]))
     audio_pos = torch.tensor([0, 1, 2])
@@ -351,6 +375,25 @@ def test_cross_attention_rope_uses_each_stream_table_and_can_be_disabled():
     wrong_video_table = rope.video_table(video_pos, (1.0, 1.0, 1.0))
     assert not torch.allclose(rotated_q, apply_rotary(video_q, wrong_video_table))
 
+    # Reverse direction: audio queries use the 1D table, video keys the 3D table.
+    audio_q = torch.randn(2, audio_table.shape[0], 3, head_dim)
+    video_k = torch.randn(2, video_table.shape[0], 3, head_dim)
+    rotated_audio_q, rotated_video_k = apply_cross_attention_rope(
+        audio_q,
+        video_k,
+        query_rope=audio_table,
+        key_rope=video_table,
+        enabled=True,
+    )
+    assert torch.equal(rotated_audio_q, apply_rotary(audio_q, audio_table))
+    assert torch.equal(rotated_video_k, apply_rotary(video_k, video_table))
+    wrong_audio_table = KandinskyRoPE1D(head_dim, max_pos=8, freqs_scaling=1.0)(audio_pos)
+    assert not torch.allclose(rotated_audio_q, apply_rotary(audio_q, wrong_audio_table))
+
+    # The AV rope holder exposes only the two stream tables; text cross-attention
+    # intentionally has no rotary table.
+    assert tuple(rope._modules) == ("video_rope", "audio_rope")
+
     unchanged_q, unchanged_k = apply_cross_attention_rope(
         video_q,
         audio_k,
@@ -371,7 +414,7 @@ def test_rope_tables_remain_float32_after_dtype_and_device_moves():
     table = audio(torch.tensor([0, 1]))
     assert table.dtype == torch.float32
 
-    video = KandinskyRoPE3D((8, 12, 12), max_pos=(4, 4, 4))
+    video = KandinskyRoPE3D((8, 10, 14), max_pos=(4, 4, 4))
     original_video_angles = [getattr(video, f"angles_{axis}").clone() for axis in range(3)]
     video = video.to(dtype=torch.bfloat16)
     for axis, original in enumerate(original_video_angles):
@@ -412,7 +455,7 @@ def test_empty_position_axes_and_meta_materialization_are_supported():
     x_empty = torch.randn(2, 0, 3, 32)
     assert apply_rotary(x_empty, empty_table).shape == (2, 0, 3, 32)
 
-    rope_3d = KandinskyRoPE3D((8, 12, 12), max_pos=(4, 4, 4))
+    rope_3d = KandinskyRoPE3D((8, 10, 14), max_pos=(4, 4, 4))
     empty_video_table = rope_3d(
         (
             torch.empty(0, dtype=torch.long),
@@ -448,7 +491,7 @@ def test_narrow_integer_positions_are_normalized_before_indexing():
     assert torch.equal(rope(long_pos.to(torch.int32)), expected)
     assert torch.equal(rope.angles_for(long_pos.to(torch.uint8)), rope.angles[long_pos])
 
-    rope3d = KandinskyRoPE3D((8, 12, 12), max_pos=(4, 4, 4))
+    rope3d = KandinskyRoPE3D((8, 10, 14), max_pos=(4, 4, 4))
     pos = (
         torch.tensor([0, 1, 3], dtype=torch.uint8),
         torch.tensor([0, 2], dtype=torch.int16),
@@ -468,7 +511,7 @@ def test_matches_pinned_diffusers_rope_modules_when_installed():
     transformer_kandinsky6 = pytest.importorskip(
         "diffusers.models.transformers.transformer_kandinsky6"
     )
-    axes_dims = (8, 12, 12)
+    axes_dims = (8, 10, 14)
     video_pos = (torch.tensor([0, 2, 0]), torch.tensor([1, 2]), torch.tensor([0, 3]))
     audio_pos = torch.tensor([0, 2, 4, 5])
     video = KandinskyRoPE3D(axes_dims, max_pos=(8, 4, 4))
@@ -507,7 +550,7 @@ def test_invalid_rope_configurations_and_positions_are_rejected():
     with pytest.raises(RoPEError, match="max_pos"):
         KandinskyRoPE1D(32, max_pos=0)
     with pytest.raises(RoPEError, match="scale_factor"):
-        KandinskyRoPE3D((8, 12, 12))(
+        KandinskyRoPE3D((8, 10, 14))(
             (
                 torch.tensor([0]),
                 torch.tensor([0]),
@@ -524,7 +567,7 @@ def test_invalid_rope_configurations_and_positions_are_rejected():
     with pytest.raises(RoPEError, match="1D"):
         rope_1d(torch.tensor([[0, 1]]))
 
-    rope_3d = KandinskyRoPE3D((8, 12, 12), max_pos=(4, 4, 4))
+    rope_3d = KandinskyRoPE3D((8, 10, 14), max_pos=(4, 4, 4))
     with pytest.raises(RoPEError, match="3 axis"):
         rope_3d((torch.tensor([0]), torch.tensor([0])))  # type: ignore[arg-type]
     with pytest.raises(RoPEError, match=r"\[0, 4\)"):
