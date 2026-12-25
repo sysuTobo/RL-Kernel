@@ -185,11 +185,14 @@ class KandinskyRoPE1D(nn.Module):
         self.register_buffer("angles", angles, persistent=False)
 
     def _build_angles(self, *, device: torch.device | str | None = None) -> Tensor:
-        freq = get_freqs(self.dim // 2, self.max_period, device=device) * self.freqs_scaling
-        return torch.outer(
-            torch.arange(self.max_pos, dtype=torch.float32, device=freq.device),
+        # Pinned modules always compute the angles on CPU; exp rounds differently
+        # on GPU, which would make table bits depend on how the module was created.
+        freq = get_freqs(self.dim // 2, self.max_period) * self.freqs_scaling
+        angles = torch.outer(
+            torch.arange(self.max_pos, dtype=torch.float32),
             freq,
         )
+        return angles if device is None else angles.to(device=device)
 
     def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
         was_meta = self.angles.is_meta
@@ -252,11 +255,13 @@ class KandinskyRoPE3D(nn.Module):
     ) -> Tensor:
         dim = self.axes_dims[axis]
         limit = self.max_pos[axis]
-        freq = get_freqs(dim // 2, self.max_period, device=device)
-        return torch.outer(
-            torch.arange(limit, dtype=torch.float32, device=freq.device),
+        # Compute on CPU for bit-identical tables across CPU/GPU/meta creation.
+        freq = get_freqs(dim // 2, self.max_period)
+        angles = torch.outer(
+            torch.arange(limit, dtype=torch.float32),
             freq,
         )
+        return angles if device is None else angles.to(device=device)
 
     def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
         was_meta = [getattr(self, f"angles_{axis}").is_meta for axis in range(3)]

@@ -448,6 +448,51 @@ def test_rope_tables_remain_float32_after_dtype_and_device_moves():
         assert bool(torch.isfinite(x.grad).all().item())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU is required")
+def test_angles_are_bit_identical_across_cpu_cuda_and_meta_creation():
+    device = torch.device("cuda", torch.cuda.current_device())
+    cpu_audio = KandinskyRoPE1D(32, max_pos=16)
+    expected_audio_angles = cpu_audio.angles.clone()
+    moved_audio = KandinskyRoPE1D(32, max_pos=16).to(device)
+    direct_audio = KandinskyRoPE1D(32, max_pos=16, device=device)
+    meta_audio = KandinskyRoPE1D(32, max_pos=16, device="meta").to_empty(device=device)
+    for other in (moved_audio, direct_audio, meta_audio):
+        assert other.angles.device.type == device.type
+        assert other.angles.dtype == torch.float32
+        assert torch.equal(other.angles.cpu(), expected_audio_angles)
+
+    axes_dims = (8, 10, 14)
+    cpu_video = KandinskyRoPE3D(axes_dims, max_pos=(4, 4, 4))
+    expected_video_angles = [getattr(cpu_video, f"angles_{axis}").clone() for axis in range(3)]
+    moved_video = KandinskyRoPE3D(axes_dims, max_pos=(4, 4, 4)).to(device)
+    direct_video = KandinskyRoPE3D(axes_dims, max_pos=(4, 4, 4), device=device)
+    meta_video = KandinskyRoPE3D(axes_dims, max_pos=(4, 4, 4), device="meta").to_empty(
+        device=device
+    )
+    for other in (moved_video, direct_video, meta_video):
+        for axis in range(3):
+            got = getattr(other, f"angles_{axis}")
+            assert got.device.type == device.type
+            assert got.dtype == torch.float32
+            assert torch.equal(got.cpu(), expected_video_angles[axis])
+
+    video_pos = (
+        torch.tensor([0, 1], device=device),
+        torch.tensor([0, 2], device=device),
+        torch.tensor([0, 1, 3], device=device),
+    )
+    audio_pos = torch.tensor([0, 2, 5], device=device)
+    ref_video = cpu_video(video_pos, KANDINSKY_LITE_VIDEO_SCALE_FACTOR)
+    ref_audio = cpu_audio(audio_pos)
+    for video, audio in (
+        (moved_video, moved_audio),
+        (direct_video, direct_audio),
+        (meta_video, meta_audio),
+    ):
+        assert torch.equal(video(video_pos, KANDINSKY_LITE_VIDEO_SCALE_FACTOR), ref_video)
+        assert torch.equal(audio(audio_pos), ref_audio)
+
+
 def test_empty_position_axes_and_meta_materialization_are_supported():
     rope_1d = KandinskyRoPE1D(32, max_pos=8)
     empty_table = rope_1d(torch.empty(0, dtype=torch.long))
